@@ -230,26 +230,72 @@ async def read_block(nr_bytes):
 
 async def read_messages():
     global waiting_for_ack
+
+    buffer = []
+
     while True:
-        bytes = await read_block(100)
-        if not bytes or len(bytes) == 0:
+        data = await read_block(100)
+
+        if not data:
             return None
-        else:
-            curPos = 0
-            msgs = []
-            while curPos < len(bytes):
-                if bytes[0] == const.COMMAND_ACK and waiting_for_ack:
+
+        buffer.extend(data)
+
+        msgs = []
+        curPos = 0
+
+        while curPos < len(buffer):
+
+            # ACK byte
+            if buffer[curPos] == const.COMMAND_ACK:
+                if waiting_for_ack:
                     waiting_for_ack.set()
                     waiting_for_ack = None
-                    curPos += 1
-                elif bytes[curPos] != 0x02:                               # incorrect start of message
-                    curPos += 1
-                else:
-                    length = bytes[curPos + 1]
-                    msgs.append(bytes[curPos:curPos+length+1])
-                    curPos += length + 1
-            if len(msgs) > 0:
-                return msgs
+
+                curPos += 1
+                continue
+
+            # Search for start-of-message byte
+            if buffer[curPos] != 0x02:
+                curPos += 1
+                continue
+
+            # We have 0x02 but don't even have the length yet.
+            if curPos + 1 >= len(buffer):
+                break
+
+            length = buffer[curPos + 1]
+
+            # Teletask length excludes checksum, so the complete
+            # frame contains length + 1 bytes.
+            packet_length = length + 1
+
+            # TCP may have delivered only part of the packet.
+            # Keep it in the buffer and wait for the next read.
+            if len(buffer) - curPos < packet_length:
+                break
+
+            msg = buffer[curPos:curPos + packet_length]
+
+            # Validate BEFORE consuming the whole claimed frame.
+            try:
+                verify_checksum(msg)
+            except Exception:
+                # We may have found a stray 0x02 inside corrupted
+                # or misaligned data. Move forward only one byte
+                # and search for the next valid frame.
+                curPos += 1
+                continue
+
+            msgs.append(msg)
+            curPos += packet_length
+
+        # Remove only data that has actually been processed.
+        if curPos:
+            del buffer[:curPos]
+
+        if msgs:
+            return msgs
 
 async def read():
     """reads and dispatches the messages as needed.
@@ -260,7 +306,6 @@ async def read():
             if not msgs:                                      # streamreader has been closed
                 break
             for msg in msgs:
-                verify_checksum(msg)
                 body = msg[1:]
                 print(f'Received: {body!r}')
                 await process_message(body[1:])
@@ -303,8 +348,8 @@ def value_to_number(value):
         print("error: invalid value: {}, can't convert".format(value))
 
 def split_2_bytes(value):
-    low = value % 255
-    high = math.trunc(value / 255)
+    low = value % 256
+    high = math.trunc(value / 256)
     return low, high
 
 async def set_actuator(asset, value):
